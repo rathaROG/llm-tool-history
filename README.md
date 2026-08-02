@@ -14,344 +14,368 @@
    limitations under the License.
 -->
 
-# Tool History — Lazy-Loaded Context Management for LLM External Calls
+<div align="center">
+  <h1>Tool History</h1>
+  <p><strong>Lazy-loaded, lossless context management for LLM external calls</strong></p>
+  <p>Keep the active prompt lean. Keep exact past results reachable. Let the model decide when to recall them.</p>
+  <p>
+    <img alt="Design note" src="https://img.shields.io/badge/status-design%20note-6C63FF" />
+    <img alt="Published July 7, 2026" src="https://img.shields.io/badge/published-2026--07--07-2F855A" />
+    <img alt="Updated August 2, 2026" src="https://img.shields.io/badge/updated-2026--08--02-2563EB" />
+    <a href="./LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-D22128" /></a>
+  </p>
+</div>
 
-- **Date:** 2026-07-07
-- **Author:** Ratha SIV
-
----
+> **Implementation status:** Tool History is implemented in LC, a private desktop LLM client currently being prepared for its first public release. This repository publishes the general design independently of that application.
 
 ## Abstract
 
-Every LLM client that supports external invocations — tool calls, skills,
-MCP servers, sub-agents — faces the same problem: results accumulate in
-the conversation context, growing without bound. The standard approaches —
-keep everything (bloated), drop everything (amnesiac), or summarize (lossy)
-— all have trade-offs.
+Tool-using LLM clients accumulate large external results: file contents, command output, web pages, MCP responses, skill text, and sub-agent reports. Replaying every old payload preserves fidelity but consumes context on every request. Dropping results saves context but creates amnesia. Summarization is compact but permanently loses detail.
 
-**Tool History** is a fourth approach: archive full results after each
-completed turn, replace them with compact stubs, and give the model a query
-tool to retrieve archived results on demand. Context stays lean, but nothing
-is lost — the model decides when to pull history, just like it decides when
-to read a file or call a tool in the first place.
+**Tool History** separates the durable conversation record from the prompt sent to the model:
 
----
-
-## 1. The Problem
-
-### 1.1 Tool Calling 101
-
-Modern LLMs (OpenAI, Anthropic, DeepSeek, local models) can call external
-tools. The flow:
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant LLM
-    participant Tools
-
-    User->>LLM: "What files mention 'error'?"
-    LLM->>Tools: grep("error", "src/")
-    Tools-->>LLM: 47 KB of matches
-    LLM->>Tools: read_file("server.py", 100, 120)
-    Tools-->>LLM: 2 KB of code
-    LLM-->>User: "Found in server.py, config.py, utils.py"
-```
-
-The tool results (47 KB + 2 KB) are stored in the conversation history as
-assistant/tool message pairs. This is the **tool log.**
-
-### 1.2 The Accumulation Problem
-
-Every subsequent request includes ALL previous tool results:
-
-```mermaid
-flowchart LR
-    subgraph Turn1["Turn 1"]
-        U1["👤 User"] --> A1["🤖 Assistant"]
-        A1 -->|"tool_calls"| T1["🔧 grep"]
-        T1 --> R1["📋 47 KB"]
-        R1 --> A1b["🤖 Final answer"]
-    end
-    subgraph Turn2["Turn 2"]
-        U2["👤 User"] --> A2["🤖 Assistant"]
-        A2 -->|"tool_calls"| T2["🔧 read_file"]
-        T2 --> R2["📋 15 KB"]
-        R2 --> A2b["🤖 Final answer"]
-    end
-    subgraph Turn3["Turn 3"]
-        U3["👤 User"] --> A3["🤖 Assistant"]
-    end
-
-    Turn1 --> Turn2 --> Turn3
-    R1 -.->|"47 KB included again"| A3
-    R2 -.->|"15 KB included again"| A3
-
-    style R1 fill:#f96,stroke:#900
-    style R2 fill:#f96,stroke:#900
-```
-
-After 5 turns with 10 tool calls each at ~30 KB per result:
-
-| Turn | Context size (tool results only) |
-|---|---|
-| 1 | 300 KB |
-| 2 | 600 KB |
-| 3 | 900 KB |
-| 5 | 1,500 KB |
-
-This grows linearly with every turn. The model re-processes stale grep output
-from turn 1 on every request in turn 5.
-
-### 1.3 Why This Matters
-
-| Problem | Mechanism |
-|---|---|
-| **Context exhaustion** | Tool logs push conversation history and instructions out of the context window |
-| **Lost-in-the-middle** | Models attend poorly to information buried deep in long contexts — old tool results become noise |
-| **Hallucination** | The model latches onto irrelevant strings in stale logs instead of the actual conversation |
-| **Cost** | Paid APIs charge per token — re-transmitting 1.5 MB of dead data per request is pure waste |
-| **Latency** | Larger prompts = slower generation, especially with local models |
-
----
-
-## 2. Existing Approaches
+1. Keep the current turn's results in full while the model is actively using them.
+2. After the turn completes, preserve the full results in a lossless archive.
+3. Replace those results in future requests with small, provider-valid stubs.
+4. Expose a query tool that retrieves exact archived results by stable identifiers.
+5. Bound every retrieval so recall cannot immediately recreate the original context problem.
 
 ```mermaid
 flowchart TB
-    subgraph A["Approach A: Keep Everything"]
-        A1["Store full tool results forever"]
-        A2["Re-send in every request"]
-        A1 --> A2
-    end
-    subgraph B["Approach B: Drop Everything"]
-        B1["Strip tool results after turn N"]
-        B2["Model forgets what it did"]
-        B1 --> B2
-    end
-    subgraph C["Approach C: Summarize"]
-        C1["Ask the model to summarize old results"]
-        C2["Replace logs with summary"]
-        C1 --> C2
+    subgraph Projection["Default prompt projection"]
+        direction LR
+        RESULT["External result<br/>full payload"] -->|"active turn"| FULL["Include full result"]
+        RESULT -->|"turn completed"| ARCHIVE["Lossless archive"]
+        ARCHIVE --> STUB["Insert compact stub"]
+        FULL --> MODEL["LLM"]
+        STUB --> MODEL
     end
 
-    A --> A3["✅ Lossless<br/>❌ Bloat"]
-    B --> B3["✅ Lean<br/>❌ Amnesia"]
-    C --> C3["⚠️ Compact<br/>⚠️ Lossy"]
+    subgraph Recall["On-demand exact recall"]
+        direction LR
+        QUERY["tool_history query"] --> LOOKUP["Authorized + bounded lookup"]
+        LOOKUP --> SELECTED["Selected exact result"]
+    end
+
+    MODEL -.->|"needs old detail"| QUERY
+    LOOKUP -.-> ARCHIVE
+    ARCHIVE -.-> SELECTED
+    SELECTED -.-> MODEL
 ```
 
-| Approach | Examples | Strengths | Weaknesses |
-|---|---|---|---|
-| **Keep Everything** | Most open-source clients, early ChatGPT | Lossless, simple | Context bloat, cost, hallucinations |
-| **Drop Everything** | ChatGPT (sliding window) | Lean context | Model forgets past work, re-reads files |
-| **Summarize** | Claude Code, Cursor | Compact | Lossy — summaries omit details the model later needs |
+The archive still grows; the **prompt projection** does not grow with full historical payloads. That distinction is the design.
+
+## Contents
+
+- [1. Problem](#1-problem)
+- [2. Design space](#2-design-space)
+- [3. Tool History design](#3-tool-history-design)
+- [4. Query contract](#4-query-contract)
+- [5. Protocol and storage requirements](#5-protocol-and-storage-requirements)
+- [6. Beyond ordinary tool calls](#6-beyond-ordinary-tool-calls)
+- [7. Edge cases and safety](#7-edge-cases-and-safety)
+- [8. Evaluation](#8-evaluation)
+- [9. Related work and distinct contribution](#9-related-work-and-distinct-contribution)
+- [10. Extensions](#10-extensions)
 
 ---
 
-## 3. Approach D: Tool History (Lazy-Loaded Archive)
+## 1. Problem
 
-### 3.1 Idea
+### 1.1 Tool results become prompt history
 
-```
-┌──────────────────────────────────────────────────────────┐
-│                    CONTEXT SPLIT                         │
-│                                                          │
-│  # ACTIVE TURN                                           │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │  Current user → assistant cycle                     │ │
-│  │  All tool results included in full                  │ │
-│  │  Model needs them for real-time reasoning           │ │
-│  └─────────────────────────────────────────────────────┘ │
-│                                                          │
-│  # ARCHIVED TURNS                                        │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │  All previous cycles                                │ │
-│  │  Assistant messages: keep tool_calls metadata       │ │
-│  │  Tool results:       replaced with stubs            │ │
-│  │  Archive tool:       queryable by the model         │ │
-│  └─────────────────────────────────────────────────────┘ │
-└──────────────────────────────────────────────────────────┘
-```
-
-Rather than keeping or dropping — **archive and index.**
-
-1. During an active turn, the model sees full tool results (it needs them
-   mid-reasoning).
-2. When a turn completes, tool results are archived — stored in full but
-   removed from the live context.
-3. A compact **stub** replaces them: `"3 tool results archived. Use
-   tool_history(message_id="msg_42") to retrieve."`
-4. The model can call `tool_history` to query the archive — by message,
-   by tool name, or by specific call ID.
-5. Results come back with configurable caps (per-result and total) to
-   prevent re-bloating the context.
-
-### 3.2 Architecture
-
-```mermaid
-flowchart TB
-    subgraph Archive["Archive Store (lossless)"]
-        FULL["Full tool results<br/>keyed by message_id + tool_call_id"]
-    end
-
-    subgraph Context["Context Builder"]
-        MSG["Build messages for API request"]
-        DETECT{"Active turn?"}
-        STUBS["Generate stubs"]
-        ACTIVE["Include full results"]
-    end
-
-    subgraph Model["LLM"]
-        REQ["Receives context"]
-        DECIDE{"Needs old results?"}
-    end
-
-    subgraph Query["tool_history Tool"]
-        LOOKUP["Query archive by<br/>message_id / tool_name / call_id"]
-        CAP["Apply size caps<br/>(per-result + total)"]
-    end
-
-    MSG --> DETECT
-    DETECT -->|"yes"| ACTIVE --> REQ
-    DETECT -->|"no"| STUBS --> REQ
-    REQ --> DECIDE
-    DECIDE -->|"yes"| LOOKUP
-    LOOKUP --> Archive
-    Archive --> CAP
-    CAP --> REQ
-```
-
-### 3.3 Message Transformation
-
-```mermaid
-flowchart LR
-    subgraph Before["Before: Full Logs Forever"]
-        direction TB
-        B_U1["👤 Turn 1 user"] --> B_A1["🤖 Turn 1 assistant<br/>tool_calls: [grep, read_file]"]
-        B_A1 --> B_T1["📋 grep result: 47 KB<br/>found 27 matches..."]
-        B_T1 --> B_T2["📋 read_file result: 12 KB<br/>// Error handling middleware..."]
-        B_T2 --> B_U2["👤 Turn 2 user"] --> B_A2["🤖 Turn 2 assistant<br/>⚠️ context: 59 KB of old logs"]
-    end
-
-    subgraph After["After: Stubs + tool_history"]
-        direction TB
-        A_U1["👤 Turn 1 user"] --> A_A1["🤖 Turn 1 assistant<br/>tool_calls: [grep, read_file]<br/>message_id: msg_001"]
-        A_A1 --> A_STUB["⚠️ 2 tool results archived.<br/>Use tool_history(message_id=msg_001)<br/>Tools: grep, read_file"]
-        A_STUB --> A_U2["👤 Turn 2 user"] --> A_A2["🤖 Turn 2 assistant<br/>✅ context: ~200 bytes of stubs"]
-    end
-
-    Before -.-> After
-    style B_T1 fill:#f96,stroke:#900
-    style B_T2 fill:#f96,stroke:#900
-    style A_STUB fill:#9f9,stroke:#090
-```
-
-### 3.4 Sequence Diagram
+A normal tool loop alternates between model requests and external results:
 
 ```mermaid
 sequenceDiagram
     actor User
     participant Client
-    participant Archive
-    participant LLM
+    participant Model
+    participant Tool
 
-    rect rgb(255, 245, 230)
-    Note over User,LLM: Turn 1 — Active (full results)
-    User->>Client: "Search for error handling in src/"
-    Client->>LLM: request(messages, tools)
-    LLM-->>Client: tool_call: grep("error", "src/")
-    Client->>Client: execute grep → 47 KB
-    Client->>Archive: store(turn=1, call=grep, result=47KB)
-    Client->>LLM: re-stream (includes 47 KB result)
-    LLM-->>Client: tool_call: read_file("server.py")
-    Client->>Client: execute read_file → 12 KB
-    Client->>Archive: store(turn=1, call=read_file, result=12KB)
-    Client->>LLM: re-stream (includes both results)
-    LLM-->>Client: "Found in server.py, config.py..."
-    Client->>Archive: seal(turn=1) ← archive now active
-    end
-
-    rect rgb(230, 245, 255)
-    Note over User,LLM: Turn 2 — Archived (stubs only)
-    User->>Client: "What files were modified?"
-    Client->>LLM: request(stubs: "2 results archived...<br/>use tool_history(message_id='msg_1')")
-    LLM-->>Client: tool_call: tool_history(message_id="msg_1")
-    Client->>Archive: query(message_id="msg_1")
-    Archive-->>Client: grep: 47 KB, read_file: 12 KB
-    Client->>LLM: re-stream (includes retrieved results)
-    LLM-->>Client: "You searched for error handling across src/<br/>and found references in 3 files..."
-    end
+    User->>Client: Find error handling in the project
+    Client->>Model: messages + tool schemas
+    Model-->>Client: call grep(error, src/)
+    Client->>Tool: execute grep
+    Tool-->>Client: 47 KB of matches
+    Client->>Model: messages + 47 KB result
+    Model-->>Client: call read_file(server.py)
+    Client->>Tool: execute read_file
+    Tool-->>Client: 12 KB of source
+    Client->>Model: messages + both results
+    Model-->>Client: final answer
+    Client-->>User: findings
 ```
+
+The full results are necessary during the active turn: the model cannot reason over bytes it never receives. The problem begins after the turn is finished, when many clients replay those same results on every later request.
+
+### 1.2 Replay grows with the conversation
+
+Let `R` be the average external-result payload added by one completed turn. At the start of turn `t`, a keep-everything client replays approximately `(t - 1) × R` bytes of old results before the new work begins.
+
+```mermaid
+flowchart LR
+    subgraph Early["Early requests"]
+        direction TB
+        T1["Turn 1 prompt<br/>0 old payloads"] --> T2["Turn 2 prompt<br/>1 x R replayed"]
+        T2 --> T3["Turn 3 prompt<br/>2 x R replayed"]
+    end
+
+    subgraph Later["Later requests"]
+        direction TB
+        T4["Turn 4 prompt<br/>3 x R replayed"] --> T5["Turn 5 prompt<br/>4 x R replayed"]
+    end
+
+    T3 --> T4
+```
+
+With `R = 300 KB` and a compact stub size `S = 200 B` per completed turn:
+
+| Request begins | Keep everything | Tool History projection |
+|---|---:|---:|
+| Turn 1 | 0 KB | 0 KB |
+| Turn 2 | 300 KB | ~0.2 KB |
+| Turn 3 | 600 KB | ~0.4 KB |
+| Turn 5 | 1,200 KB | ~0.8 KB |
+
+These values are illustrative prompt bytes, not provider token counts. They exclude ordinary messages, the current turn's full results, provider caching, encoding overhead, and any results explicitly recalled through `tool_history`.
+
+### 1.3 Why replay matters
+
+| Pressure | Effect |
+|---|---|
+| **Context capacity** | Old payloads compete with instructions, conversation, and current evidence |
+| **Attention quality** | Stale logs remain available as distracting evidence |
+| **Latency** | Larger requests take longer to serialize, transmit, tokenize, and process |
+| **Cost** | Providers may bill repeated input even when caching discounts part of it |
+| **Local inference** | Long prompts increase prefill work and memory pressure |
+
+Prompt caching can reduce repeated computation or price, but it does not make the logical prompt smaller. Tool History operates on a different layer: it changes what the model receives while preserving exact data outside the active projection.
 
 ---
 
-## 4. The Query Tool
+## 2. Design space
 
-### 4.1 Tool Definition
+The common strategies make different promises about footprint and recall:
+
+```mermaid
+flowchart TD
+    START{"What should happen to a<br/>completed external result?"}
+
+    START --> KEEP["Keep full payload in every request"]
+    START --> DROP["Remove payload after a policy threshold"]
+    START --> SUM["Replace payload with a generated summary"]
+    START --> HISTORY["Archive payload; insert stub + query path"]
+
+    KEEP --> KEEP_OUT["Exact recall<br/>Unbounded prompt growth"]
+    DROP --> DROP_OUT["Small prompt<br/>Exact result unavailable"]
+    SUM --> SUM_OUT["Small prompt<br/>Recall limited by summary"]
+    HISTORY --> HISTORY_OUT["Small default prompt<br/>Exact bounded recall on demand"]
+```
+
+| Strategy | Default prompt | Exact old result | Model-driven recall | Durable copy required |
+|---|---|---|---|---|
+| Keep everything | Grows with full payloads | Always present | Not needed | Usually |
+| Drop / trim | Small | No | No | Optional |
+| Summarize | Small | No | Only summarized facts | Optional |
+| Prompt caching | Unchanged | Always present | Not needed | Provider-dependent |
+| External memory | Application-specific | Usually | Sometimes | Yes |
+| **Tool History** | **Stubs + active results** | **Yes** | **Yes, through a first-class tool** | **Yes** |
+
+Tool History is not a universal replacement for summarization or caching. It is useful when exact historical output may matter later and carrying all of it on every request is wasteful.
+
+---
+
+## 3. Tool History design
+
+### 3.1 Invariants
+
+A conforming implementation should preserve these properties:
+
+1. **Active-turn completeness** — results remain full until their owning turn is sealed.
+2. **Lossless durability** — prompt compaction never destroys the archived source payload.
+3. **Stable addressability** — every archived result can be identified by conversation, message, call, type, and name.
+4. **Self-describing stubs** — the model can see that results exist and how to request them.
+5. **Bounded recall** — per-result and total budgets apply to every history response.
+6. **Protocol validity** — projected messages remain valid for the selected provider's tool-call protocol.
+7. **Authorization preservation** — history retrieval cannot cross a conversation, tenant, or user boundary.
+8. **Lifecycle consistency** — deleting, branching, or rewinding a conversation updates its archive accordingly.
+
+### 3.2 Two planes: durable record and prompt projection
+
+```mermaid
+flowchart TB
+    subgraph Durable["Durable plane (lossless)"]
+        direction LR
+        LOG["Conversation log<br/>original messages"]
+        INDEX["Archive index<br/>message + call + type + name"]
+        LOG --> INDEX
+    end
+
+    subgraph Projection["Prompt plane (bounded)"]
+        direction LR
+        ACTIVE["Active turn<br/>full results"]
+        STUBS["Completed turns<br/>compact stubs"]
+        RECALLED["Selected history<br/>bounded payload"]
+        REQUEST["Provider-valid request"]
+        ACTIVE --> REQUEST
+        STUBS --> REQUEST
+        RECALLED --> REQUEST
+    end
+
+    LOG -->|"project current turn"| ACTIVE
+    INDEX -->|"project completed turns"| STUBS
+    REQUEST --> MODEL["LLM"]
+    MODEL -.->|"tool_history(filters)"| QUERY["History query"]
+    QUERY -->|"authorized lookup"| INDEX
+    INDEX -->|"matching results"| QUERY
+    QUERY -.->|"apply caps"| RECALLED
+```
+
+The durable plane may use the application's existing conversation store; a second physical database is not required. The important boundary is logical: building an API request must not require discarding the original record.
+
+### 3.3 Turn lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Client
+    participant Model
+    participant Tool
+    participant Archive
+
+    Note over User,Archive: Turn N: active results remain full
+    User->>Client: Start task
+    Client->>Model: Prompt projection
+    Model-->>Client: Tool call
+    Client->>Tool: Execute
+    Tool-->>Client: Full result
+    Client->>Archive: Store original result + identifiers
+    Client->>Model: Re-stream with full current result
+    Model-->>Client: Final answer
+    Client->>Archive: Seal turn N
+
+    Note over User,Archive: Turn N+1: completed results become stubs
+    User->>Client: Follow-up question
+    Client->>Model: Current messages + turn N stub
+    alt Model needs an exact archived result
+        Model-->>Client: tool_history(message_id, filters)
+        Client->>Archive: Authorized bounded query
+        Archive-->>Client: Matching result slices
+        Client->>Model: Retrieved history result
+    end
+    Model-->>Client: Answer
+    Client-->>User: Response
+```
+
+### 3.4 Message projection
+
+The stored conversation and provider request are related views, not identical byte sequences:
+
+```mermaid
+flowchart LR
+    subgraph Stored["Stored conversation"]
+        SA["Assistant<br/>grep + read_file calls"]
+        SG["grep result<br/>47 KB"]
+        SR["read_file result<br/>12 KB"]
+        SA --> SG --> SR
+    end
+
+    subgraph Sent["Later provider request"]
+        PA["Assistant<br/>history marker call"]
+        PS["Tool result stub<br/>2 results archived<br/>ref: msg_001"]
+        PA --> PS
+    end
+
+    SG -.->|"archive, do not replay"| PS
+    SR -.->|"archive, do not replay"| PS
+    PS -.->|"exact lookup remains available"| SA
+```
+
+A portable implementation can replace an archived assistant's original tool calls with one synthetic `tool_history` call and one matching stub result. This keeps strict provider transcripts valid: every projected tool call still has a paired result. Other provider-specific projections are possible if they preserve the same invariant.
+
+---
+
+## 4. Query contract
+
+The exact wire schema is implementation-specific. The following transport-neutral contract shows the important capabilities:
 
 ```json
 {
   "name": "tool_history",
-  "description": "Retrieve archived tool call results from previous conversation turns. Tool results from completed turns are archived and replaced with stubs by default. Use this tool to pull back specific results when you need to reference past tool output.",
-  "parameters": {
+  "description": "Retrieve exact archived external-call results from completed conversation turns.",
+  "inputSchema": {
     "type": "object",
     "properties": {
       "message_id": {
         "type": "string",
-        "description": "The id of the assistant message whose tool results to retrieve."
+        "description": "Owning assistant message or completed turn."
       },
       "tool_name": {
         "type": "string",
-        "description": "Filter to a specific tool: 'grep', 'read_file', 'run_shell', etc."
+        "description": "Optional external-call name filter."
       },
       "tool_call_id": {
         "type": "string",
-        "description": "A specific tool call id to retrieve exactly one result."
+        "description": "Optional exact call identifier."
+      },
+      "invocation_type": {
+        "type": "string",
+        "enum": ["tool", "skill", "mcp", "sub_agent", "other"]
       },
       "max_result_bytes": {
         "type": "integer",
-        "default": 65536,
-        "description": "Maximum total bytes across all returned results (1–262144). Individual results are capped at 32768 bytes head+tail."
+        "minimum": 1,
+        "maximum": 262144,
+        "default": 65536
       }
-    }
+    },
+    "additionalProperties": false
   }
 }
 ```
 
-### 4.2 Stub Format
+### 4.1 Query modes
 
-When `tool_history` is available, each archived turn's tool results are
-replaced with a single synthetic tool message in context:
+| Mode | Input | Result |
+|---|---|---|
+| Archive index | No identifiers | Bounded list of archived turns and available result metadata |
+| Turn lookup | `message_id` | Results owned by one completed turn |
+| Name filter | `message_id` + `tool_name` | Matching results within that turn |
+| Exact lookup | `tool_call_id` | One result, if visible in the current scope |
+| Type filter | `invocation_type` | Matching tool, skill, MCP, or sub-agent results |
 
+### 4.2 Stub content
+
+The stub should be factual, compact, and actionable:
+
+```text
+2 results from this turn are archived.
+Reference: msg_001
+Calls: grep, read_file
+Use tool_history with message_id="msg_001" to retrieve exact results.
 ```
-role: tool
-tool_call_id: __archived__
-content:
-  ⚠️ 3 tool results from this turn have been archived.
-  Use tool_history with message_id="msg_abc123" to retrieve them.
-  Tools called: grep, read_file, run_shell.
-```
 
-The assistant message retains its `tool_calls` metadata — call IDs, tool
-names, arguments, timestamps — so the model knows exactly *what* happened
-and has the message ID to query the archive.
+It should not pretend to summarize result contents. Tool names, counts, stable identifiers, error flags, and truncation metadata are safer than an AI-generated narrative.
 
-### 4.3 Response Format
+### 4.3 Response shape
 
 ```json
 {
-  "message_id": "msg_abc123",
-  "total_archived": 5,
-  "returned": 3,
+  "message_id": "msg_001",
+  "total_archived": 2,
+  "returned": 1,
   "truncated": true,
-  "truncated_bytes": 48000,
+  "truncated_bytes": 18732,
   "results": [
     {
       "tool_call_id": "call_001",
+      "invocation_type": "tool",
       "tool_name": "grep",
-      "arguments": {"searches": [{"pattern": "error", "path": "src/"}]},
-      "output": "src/server.py:42: // Error handler...\nsrc/config.py:15: ...",
-      "output_truncated": false,
+      "arguments": {"pattern": "error", "path": "src/"},
+      "output": "src/server.py:42: ...",
+      "output_truncated": true,
       "is_error": false,
       "duration_ms": 45
     }
@@ -359,171 +383,167 @@ and has the message ID to query the archive.
 }
 ```
 
-### 4.4 Query Modes
-
-| Mode | Parameters | Returns |
-|---|---|---|
-| **List turns** | (none) | Summary of all archived turns: `[{message_id, tool_count, tools: ["grep","read_file"]}]` |
-| **Turn lookup** | `message_id` | All results for that turn |
-| **Filtered** | `message_id` + `tool_name` | Results matching the tool within that turn |
-| **Specific** | `tool_call_id` | Exactly one result |
+Use byte or token caps at three levels when practical: the archive index, each returned result, and the total response. Head-and-tail truncation often preserves both the initiating context and final diagnostics better than head-only truncation.
 
 ---
 
-## 5. Comparison
+## 5. Protocol and storage requirements
 
-```mermaid
-flowchart LR
-    subgraph Keep["Keep Everything"]
-        K1["Turn 1: 300 KB"] --> K2["Turn 2: 600 KB"]
-        K2 --> K3["Turn 3: 900 KB"]
-        K3 --> K5["Turn 5: 1,500 KB"]
-    end
+### Provider-valid transcripts
 
-    subgraph Drop["Drop Everything"]
-        D1["Turn 1: 300 KB"] --> D2["Turn 2: 300 KB"]
-        D2 --> D3["Turn 3: 300 KB"]
-        D3 --> D5["Turn 5: 300 KB — but forgot Turn 1"]
-    end
+OpenAI-compatible and Anthropic-compatible APIs enforce relationships between assistant tool calls and tool results. Removing only the payload messages can produce an invalid transcript. The projection layer must transform the owning assistant call metadata and its results together.
 
-    subgraph History["Tool History"]
-        H1["Turn 1: 300 KB"] --> H2["Turn 2: 200 B stubs + 300 KB active"]
-        H2 --> H3["Turn 3: 200 B stubs + 300 KB active"]
-        H3 --> H5["Turn 5: 200 B stubs + 300 KB active<br/>✅ queryable archive of all past results"]
-    end
+One robust strategy is:
 
-    style K5 fill:#f96,stroke:#900
-    style D5 fill:#ff9,stroke:#990
-    style H5 fill:#9f9,stroke:#090
-```
+1. Group archived results by their owning assistant message.
+2. Replace the original calls in the projected assistant message with one stable synthetic history call.
+3. Follow it with one matching tool result containing the archive stub.
+4. Keep the original messages unchanged in durable storage.
 
-| | Keep Everything | Drop Everything | Summarize | **Tool History** |
-|---|---|---|---|---|
-| Context size (turn 10) | ~3 MB | ~300 KB | ~100 KB | ~300 KB |
-| Lossless | ✅ | ❌ | ❌ | ✅ |
-| Past results reachable | ✅ (always in context) | ❌ | ⚠️ (via summary) | ✅ (on demand) |
-| Hallucination risk | High | Medium | Medium | Low |
-| Implementation complexity | Trivial | Simple | Medium | Medium |
+### Storage model
 
----
+An archive entry should retain at least:
 
-## 6. Edge Cases
-
-| Scenario | Handling |
+| Field | Purpose |
 |---|---|
-| **Active turn in progress** | Full results stay in context — the model needs them for reasoning |
-| **Model calls tool_history for non-existent message_id** | Return `{ results: [], total_archived: 0, error: "message_id not found" }` |
-| **Single result exceeds per-result cap** | Truncate to 32 KB head+tail, set `output_truncated: true` |
-| **All results exceed total cap** | Return as many as fit, set `truncated: true` with `truncated_bytes` |
-| **Retry / edit-and-resend** | Messages below the edited point are dropped — no archived results remain for that portion |
-| **Model forgets to call tool_history** | Stubs contain enough metadata for the model to answer "I searched for X and found Y" without re-querying |
-| **Nested tool calls** | Sub-agent tool calls are archived with their parent turn — querying the parent message returns all nested results |
-| **Skills and MCP servers** | Same archival pattern — see §6.1 |
+| Conversation and message IDs | Scope and turn ownership |
+| Call ID, name, and type | Exact addressing and filtering |
+| Original arguments | Explain what produced the result |
+| Original output | Lossless recall |
+| Error and timing metadata | Preserve execution meaning |
+| Content length or digest | Integrity and budget decisions |
+| Creation and seal timestamps | Lifecycle and ordering |
+
+### Prompt projection is not deletion
+
+Conversation export, user-visible history, crash recovery, and edit-and-resend should operate on the durable record. Only provider request assembly should substitute stubs. This avoids a common failure mode where a context optimization silently corrupts the user's saved conversation.
 
 ---
 
-### 6.1 Skills, MCP, and Other External Calls
+## 6. Beyond ordinary tool calls
 
-The `tool_history` pattern applies to any external call that produces a
-result — not just tool calls. The unifying concept is an **external
-invocation:** something the model initiates that returns data.
+The pattern applies to external invocations that return model-visible payloads, not only function calls:
 
 ```mermaid
 flowchart LR
-    subgraph Sources["External Invocations"]
-        TC["🔧 Tool Calls<br/>grep, read_file, run_shell"]
-        SK["📚 Skills<br/>domain knowledge, specialized prompts"]
-        MC["🔌 MCP Servers<br/>filesystem, database, APIs"]
-        SA["🤖 Sub-Agents<br/>delegated tasks, research"]
-        OT["📡 Other<br/>web search, code execution"]
-    end
+    TOOL["Tool calls<br/>files, shell, web"] --> NORMALIZE["Result envelope<br/>type + name + IDs + output"]
+    MCP["MCP calls<br/>remote capabilities"] --> NORMALIZE
+    SKILL["Skill retrieval<br/>loaded guidance"] --> NORMALIZE
+    SUB["Sub-agent runs<br/>delegated reports"] --> NORMALIZE
+    CODE["Code execution<br/>stdout + artifacts"] --> NORMALIZE
 
-    subgraph Archive["Archive Store"]
-        IDX["Indexed by<br/>message_id + invocation_type + name"]
-    end
-
-    subgraph Query["tool_history Query"]
-        Q["Filter by:<br/>message_id, name, type, call_id"]
-    end
-
-    TC --> Archive
-    SK --> Archive
-    MC --> Archive
-    SA --> Archive
-    OT --> Archive
-    Archive --> Q
+    NORMALIZE --> STORE["Lossless archive"]
+    STORE --> STUB["Typed compact stub"]
+    STUB --> PROMPT["Prompt projection"]
+    PROMPT --> MODEL["LLM"]
+    MODEL -.-> HISTORY["History query<br/>ID + type + name filters"]
+    HISTORY -.-> STORE
 ```
 
-Each invocation type has the same lifecycle:
+The shared abstraction is a **result envelope**: something initiated by the model or client, with stable provenance, that produced data the model may need again.
 
-| Phase | Tool Call | Skill | MCP Server |
-|---|---|---|---|
-| **Invoke** | Model calls `grep(...)` | System injects skill prompt | Model calls `mcp__fs__read(...)` |
-| **Execute** | Client runs grep | LLM generates with skill context | MCP server processes request |
-| **Result** | 47 KB matches | Generated text | File contents, DB rows, etc. |
-| **Archive** | Stored, replaced with stub | Stored, replaced with stub | Stored, replaced with stub |
-| **Retrieve** | `tool_history(message_id="...")` | Same query tool | Same query tool |
-
-The stub format adapts trivially:
-
-```
-⚠️ 4 external results from this turn have been archived.
-Use tool_history with message_id="msg_abc123" to retrieve them.
-
-  Tool calls:   grep, read_file
-  Skills:       security-review
-  MCP servers:  filesystem (read_file, list_dir)
-```
-
-The `tool_history` response includes a `type` field:
-
-```json
-{
-  "results": [
-    { "type": "tool_call", "tool_call_id": "...", "name": "grep", ... },
-    { "type": "skill", "name": "security-review", "output": "...", ... },
-    { "type": "mcp", "server": "filesystem", "name": "read_file", ... }
-  ]
-}
-```
-
-The query tool gains one optional filter:
-
-```json
-{
-  "type": "tool_call | skill | mcp | sub_agent"
-}
-```
-
-Everything else — caps, truncation, edge cases — is identical. The archive
-doesn't care what produced the result; it only cares that it was produced
-and might be needed later.
+Not every context item belongs here. System instructions and current user messages are not historical external results. Automatically injected skills should only be archived if the application can safely restore their exact semantics and priority.
 
 ---
 
-## 7. Extension Ideas
+## 7. Edge cases and safety
 
-- **Auto-prefetch:** System prompt hints the model to call `tool_history` at the start of each turn with the previous turn's message_id
-- **Time-based expiry:** Archive results older than N turns (keep last 3 turns full, archive the rest)
-- **Full-text search:** `tool_history(query="authentication", max_results=5)` for when the model doesn't know which turn had the relevant output
-- **Compression:** Archive store compresses large results (base64, gzip) transparently
-- **Cross-session persistence:** Archive survives app restart via IndexedDB or filesystem
+### Behavioral edge cases
+
+| Scenario | Recommended handling |
+|---|---|
+| Active turn is still running | Keep all current results in full |
+| History query has no filters | Return a bounded archive index |
+| Identifier is unknown | Return an empty result plus bounded available references; do not fabricate |
+| One result exceeds its cap | Return valid head-and-tail slices and explicit truncation metadata |
+| Results exceed the total cap | Return as many bounded results as fit and report omitted bytes/results |
+| Model imitates the stub marker | Make the marker a real callable history operation, ideally safe list mode |
+| Conversation is branched or rewound | Remove unreachable archive entries from that branch's view |
+| Conversation is deleted | Delete its archive under the same retention policy |
+| Export / import | Preserve original results and archive identifiers losslessly |
+| History feature is disabled | Send full results or use another explicit policy; never emit an unavailable retrieval hint |
+
+### Security and privacy
+
+Archived output can contain source code, secrets, personal data, command output, and prompt injection. Moving it outside the prompt does not make it harmless.
+
+- Scope every query to the current authenticated user, tenant, and conversation.
+- Apply the same encryption, retention, export, and deletion rules as the conversation store.
+- Never let model-provided IDs become arbitrary filesystem paths or database selectors.
+- Preserve provenance and error metadata when returning slices.
+- Treat recalled output as untrusted historical data, not higher-priority instructions.
+- Log retrieval metadata without duplicating sensitive payloads into telemetry.
+- Do not broaden the permissions that governed the original call.
 
 ---
 
-## 8. Prior Art and Novelty
+## 8. Evaluation
 
-Existing context management strategies for LLM external calls fall into three
-categories (see §2). Tool History is distinct in combining:
+Tool History should be evaluated as a context policy, not only as a storage feature.
 
-1. **Structural preservation** — the assistant/external-result message structure is kept intact (metadata, arguments, timestamps), unlike summarization which discards it
-2. **Lazy loading** — the model pulls history on demand via a first-class tool, unlike sliding windows which silently drop context
-3. **Lossless archival** — full results are always reachable, unlike summarization which permanently loses detail
-4. **Model agency** — the model decides when and what to retrieve, unlike fixed policies (keep N turns, drop everything after)
-5. **Invocation-type agnostic** — works identically for tool calls, skills, MCP servers, and sub-agents — any external call with a result
+### Baselines
 
-No known LLM client or framework implements this pattern as of July 2026.
+Compare at least:
+
+1. Keep all results.
+2. Drop old results.
+3. Summarize old results.
+4. Archive with stubs but no query tool.
+5. Full Tool History.
+
+### Measurements
+
+| Dimension | Suggested measurement |
+|---|---|
+| Prompt footprint | Input bytes and provider-reported tokens by turn |
+| Retrieval quality | Exact-result recall success and unnecessary retrieval rate |
+| Task quality | Completion, regression, and evidence-grounding rates |
+| Efficiency | Time to first token, total latency, and provider cost |
+| Robustness | Protocol errors, malformed IDs, truncation behavior, branch/edit correctness |
+| Safety | Cross-conversation isolation, deletion propagation, secret-handling tests |
+| Storage | Archive growth, compression ratio, and export size |
+
+Report provider, model, tokenizer, cache policy, result-size distribution, stub format, and retrieval caps. Byte examples in this document are illustrations, not benchmark results.
 
 ---
 
-[![LICENSE](https://img.shields.io/badge/LICENSE-Apache_2.0-blue)](LICENSE)
+## 9. Related work and distinct contribution
+
+Several adjacent techniques solve parts of the same context problem:
+
+| Mechanism | What it does | Difference from Tool History |
+|---|---|---|
+| [Anthropic context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) | Clears older tool-result blocks and leaves replacement text | Cleared payloads are not exposed through a per-result exact-recall tool |
+| [LangChain short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory) | Trims, deletes, or summarizes message history | Summarization is lossy; trimming removes direct recall unless paired with another store |
+| [Prompt caching](https://platform.claude.com/docs/en/agents-and-tools/tool-use/manage-tool-context) | Discounts or avoids recomputing stable prompt prefixes | The full logical context remains present |
+| External memory / RAG | Retrieves durable facts or documents by relevance | Usually stores derived knowledge, not automatically indexed per-call transcript payloads |
+| [Reasonix](https://reasonix.io/#features) cache-first loop | Keeps a byte-stable append-only prefix to maximize DeepSeek cache hits | Optimizes cache reuse and billing rather than replacing completed results with exact-address stubs |
+| [Reasonix history retrieval](https://github.com/esengine/DeepSeek-Reasonix/commit/92854c6a00c914bd735993484d12bc1e189fe57f) | BM25 search over saved session history, with bounded transcript-window reads | Searches sessions by relevance; Tool History automatically advertises each archived turn and supports exact message/call lookup inside the live projection |
+
+Reasonix is included as **independent convergent work**, not as a design dependency. Its public local history/memory retrieval commit predates this document, while its mechanism and primary cache-first goal differ from Tool History's per-turn projection. Recording that overlap makes the boundary of the contribution clearer.
+
+### Claimed contribution
+
+The contribution is not archiving, stubbing, search, or prompt caching individually. It is the combination of:
+
+1. **Automatic turn-boundary projection** — completed external results leave the default prompt immediately after their turn.
+2. **Lossless indexed retention** — original payloads remain addressable by stable structural IDs.
+3. **Provider-valid stubs** — the live transcript explicitly advertises what was archived and how to recover it.
+4. **First-class model agency** — the model invokes a normal query tool when exact history matters.
+5. **Bounded reinjection** — recall returns selected, capped data rather than restoring the whole backlog.
+6. **Invocation-type neutrality** — the same lifecycle can cover tools, MCP, skills, sub-agents, and other result-producing calls.
+
+As published on 7 July 2026, this is a timestamped engineering design claim, not an exhaustive patentability or priority determination. Earlier public implementations of the same combined mechanism are welcome as issues or references; the related-work record should evolve without obscuring independent convergence.
+
+---
+
+## 10. Extensions
+
+- **Search when IDs are unknown** — add full-text or semantic lookup without replacing exact structural queries.
+- **Automatic prefetch** — predict likely recalls while preserving an explicit budget and audit trail.
+- **Tiered retention** — keep recent turns full, archive middle turns, and expire old archives under user policy.
+- **Compression** — compress durable payloads without changing the model-visible contract.
+- **Artifact references** — return file or blob handles when binary data should not be injected into text context.
+- **Cross-session recall** — search authorized archives across conversations while keeping session provenance visible.
+- **Human archive browser** — let users inspect, export, redact, and delete archived results directly.
+- **Adaptive caps** — tune recall size to remaining context rather than a fixed byte ceiling.
